@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <link rel="manifest" href="manifest.json">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Страны">
+    <link rel="apple-touch-icon" href="icon-192.png">
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Страны: Мультиплеер</title>
+    <style>
+        * {
+            user-select: none;
+            touch-action: manipulation;
+        }
+        body {
+            background: #0a2f44;
+            font-family: system-ui, sans-serif;
+            margin: 0;
+            padding: 10px;
+            color: white;
+        }
+        #game-container {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        canvas {
+            background: #1e3a5f;
+            border-radius: 12px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.3);
+            touch-action: none;
+            width: 100%;
+            height: auto;
+            cursor: pointer;
+        }
+        .panel {
+            background: rgba(0,0,0,0.7);
+            border-radius: 20px;
+            padding: 10px;
+            margin-top: 10px;
+            width: 100%;
+            max-width: 800px;
+            backdrop-filter: blur(5px);
+        }
+        .buildings {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 10px;
+        }
+        .building-btn {
+            background: #2c5282;
+            border: none;
+            color: white;
+            padding: 8px 12px;
+            border-radius: 40px;
+            font-size: 12px;
+            font-weight: bold;
+            box-shadow: 0 2px 5px black;
+            touch-action: manipulation;
+            cursor: pointer;
+        }
+        .building-btn:active { transform: scale(0.96); }
+        .info {
+            display: flex;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+            font-size: 14px;
+            margin-bottom: 8px;
+        }
+        .actions {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 8px;
+        }
+        select, button {
+            background: #1a365d;
+            color: white;
+            border: none;
+            padding: 6px 12px;
+            border-radius: 20px;
+            font-size: 14px;
+        }
+        .notifications {
+            background: #000000aa;
+            border-radius: 12px;
+            padding: 5px;
+            font-size: 12px;
+            max-height: 80px;
+            overflow-y: auto;
+        }
+        .notification {
+            padding: 3px;
+            border-bottom: 1px solid #3b82f6;
+        }
+        @media (max-width: 600px) {
+            .building-btn { font-size: 10px; padding: 6px 10px; }
+            .info { font-size: 11px; }
+        }
+    </style>
+    <!-- Firebase SDK -->
+    <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-database-compat.js"></script>
+</head>
+<body>
+<div id="game-container">
+    <canvas id="gameCanvas" width="800" height="600"></canvas>
+    <div class="panel">
+        <div class="info">
+            <span id="playerName">—</span>
+            <span>💰 <span id="money">0</span></span>
+            <span>⚔️ Сила: <span id="military">0</span></span>
+            <span>📈 доход/с: <span id="income">0</span></span>
+        </div>
+        <div class="buildings" id="buildingsPanel"></div>
+        <div class="actions">
+            <select id="targetPlayerSelect"></select>
+            <button id="warBtn">⚔️ Война</button>
+            <button id="allyBtn">🤝 Союз</button>
+            <button id="breakAllyBtn">💔 Разорвать союз</button>
+        </div>
+        <div class="notifications" id="notifications"></div>
+    </div>
+</div>
+
+<script>
+    // ------------------- КОНФИГУРАЦИЯ FIREBASE (ЗАМЕНИТЬ НА ВАШУ!) -----------------
+    const firebaseConfig = {
+        apiKey: "ВАШ_API_KEY",
+        authDomain: "ВАШ_ПРОЕКТ.firebaseapp.com",
+        databaseURL: "https://ВАШ_ПРОЕКТ-default-rtdb.firebaseio.com",
+        projectId: "ВАШ_ПРОЕКТ",
+        storageBucket: "ВАШ_ПРОЕКТ.appspot.com",
+        messagingSenderId: "123456789",
+        appId: "1:123456789:web:..."
+    };
+    // -------------------------------------------------------------------------
+
+    const app = firebase.initializeApp(firebaseConfig);
+    const db = firebase.database();
+
+    // ------------------- ПАРАМЕТРЫ КАРТЫ -------------------
+    const CELL_W = 20;     // ширина клетки в пикселях
+    const MAP_W = 40;      // 40x30 клеток
+    const MAP_H = 30;
+    let canvas = document.getElementById('gameCanvas');
+    let ctx = canvas.getContext('2d');
+    canvas.width = MAP_W * CELL_W;
+    canvas.height = MAP_H * CELL_H;
+
+    // Структуры данных (синхронизируются через Firebase)
+    let world = [];          // тип клетки: 0-вода, 1-материк, 2-скрытый остров, 3-открытый остров
+    let players = [];        // список игроков { id, name, flagColor, money, militaryStrength, cells, buildings, allies, enemies }
+    let buildings = [];      // { id, x, y, type, ownerId, createdAt, lifetime }
+    let currentPlayerId = null;
+    let myPlayer = null;
+    let selectedBuildingType = null;
+    let notifications = [];
+
+    // Список доступных зданий (тип, цена, описание)
+    const BUILDINGS_DATA = {
+        earth_processor: { name: "🌾 Обрабатыватель", cost: 50, incomePerSec: 1, lifetimeSec: 300, military: 0 },
+        military_station: { name: "⚔️ Военная станция", cost: 60, incomePerSec: 0, lifetimeSec: 0, military: 1, costMultiplier: true },
+        small_factory: { name: "🏭 Малый завод", cost: 200, incomePerSec: 10, lifetimeSec: 120, military: 0 },
+        finder: { name: "🔭 Находитель", cost: 1000, incomePerSec: 0, lifetimeSec: 0, military: 0, edgeOnly: true },
+        factory: { name: "🏭 Завод", cost: 100000, incomePerSec: 250, lifetimeSec: 300, military: 0 },
+        mine: { name: "⛏️ Шахта", cost: 100000, incomePerSec: 100, lifetimeSec: 0, military: 0, maxCount: 10 },
+        fleet: { name: "⚓ Флот", cost: 50000, incomePerSec: 0, lifetimeSec: 0, military: 0 }
+    };
+
+    // Генерация карты (один раз при первом запуске)
+    function generateMap() {
+        let map = Array(MAP_W).fill().map(() => Array(MAP_H).fill(0));
+        // центральный материк (эллипс)
+        let cx = MAP_W/2, cy = MAP_H/2;
+        let rx = MAP_W/3, ry = MAP_H/3;
+        for (let x=0; x<MAP_W; x++) {
+            for (let y=0; y<MAP_H; y++) {
+                let dx = (x-cx)/rx, dy = (y-cy)/ry;
+                if (dx*dx + dy*dy <= 1) map[x][y] = 1;
+            }
+        }
+        // скрытые острова (30 штук)
+        for (let i=0; i<30; i++) {
+            let angle = Math.random() * 2 * Math.PI;
+            let dist = rx + 5 + Math.random() * 15;
+            let ix = Math.floor(cx + dist * Math.cos(angle));
+            let iy = Math.floor(cy + dist * Math.sin(angle));
+            if (ix>=0 && ix<MAP_W && iy>=0 && iy<MAP_H && map[ix][iy]==0) {
+                // маленький квадрат 2x2
+                for (let dx=-1; dx<=1; dx++)
+                    for (let dy=-1; dy<=1; dy++)
+                        if (ix+dx>=0 && ix+dx<MAP_W && iy+dy>=0 && iy+dy<MAP_H)
+                            map[ix+dx][iy+dy] = 2;
+            }
+        }
+        return map;
+    }
+
+    // Получить все клетки материка для равномерного деления
+    function getLandCells(map) {
+        let cells = [];
+        for (let x=0; x<MAP_W; x++)
+            for (let y=0; y<MAP_H; y++)
+                if (map[x][y] === 1) cells.push({x,y});
+        return cells;
+    }
+
+    // Равномерный дележ между игроками
+    function partitionLand(landCells, numPlayers) {
+        landCells.sort(() => Math.random() - 0.5); // перемешаем
+        let chunks = Array(numPlayers).fill().map(() => []);
+        landCells.forEach((cell, idx) => chunks[idx % numPlayers].push(cell));
+        return chunks;
+    }
+
+    // Создать начальное состояние игры (только при первом подключении)
+    function initGameState(playersList) {
+        let map = generateMap();
+        let land = getLandCells(map);
+        let chunks = partitionLand(land, playersList.length);
+        for (let i=0; i<playersList.length; i++) {
+            playersList[i].cells = chunks[i];
+            playersList[i].money = 50;
+            playersList[i].militaryStrength = 0;
+            playersList[i].buildings = [];
+            playersList[i].allies = [];
+            playersList[i].enemies = [];
+            playersList[i].flagColor = `hsl(${Math.random()*360}, 70%, 60%)`;
+        }
+        return { world: map, players: playersList, buildings: [] };
+    }
+
+    // Добавить уведомление
+    function addNotification(msg) {
+        notifications.unshift({ text: msg, time: Date.now() });
+        if (notifications.length > 8) notifications.pop();
+        renderNotifications();
+    }
+
+    function renderNotifications() {
+        let div = document.getElementById('notifications');
+        div.innerHTML = notifications.map(n => `<div class="notification">${n.text}</div>`).join('');
+    }
+
+    // Перерисовать карту и здания
+    function render() {
+        if (!world.length) return;
+        for (let x=0; x<MAP_W; x++) {
+            for (let y=0; y<MAP_H; y++) {
+                let type = world[x][y];
+                let color;
+                if (type === 1) color = '#2d6a4f';
+                else if (type === 2) color = '#6c757d';
+                else if (type === 3) color = '#52b788';
+                else color = '#1e3a5f';
+                ctx.fillStyle = color;
+                ctx.fillRect(x*CELL_W, y*CELL_W, CELL_W-1, CELL_W-1);
+                // Владелец клетки
+                let owner = players.find(p => p.cells.some(cell => cell.x===x && cell.y===y));
+                if (owner) {
+                    ctx.strokeStyle = owner.flagColor;
+                    ctx.lineWidth = 2;
+                    ctx.strokeRect(x*CELL_W, y*CELL_W, CELL_W-1, CELL_W-1);
+                }
+            }
+        }
+        // Здания
+        for (let b of buildings) {
+            let col = '#aaa';
+            if (b.type === 'earth_processor') col = '#b68b40';
+            if (b.type === 'military_station') col = '#e63946';
+            if (b.type === 'small_factory') col = '#4d908e';
+            if (b.type === 'finder') col = '#9c27b0';
+            if (b.type === 'factory') col = '#ffb703';
+            if (b.type === 'mine') col = '#3e5c76';
+            if (b.type === 'fleet') col = '#219ebc';
+            ctx.fillStyle = col;
+            ctx.fillRect(b.x*CELL_W, b.y*CELL_W, CELL_W-1, CELL_W-1);
+            ctx.fillStyle = 'white';
+            ctx.font = "10px sans-serif";
+            ctx.fillText(b.type[0], b.x*CELL_W+4, b.y*CELL_W+12);
+        }
+    }
+
+    // Обновить UI панель
+    function updateUI() {
+        if (!myPlayer) return;
+        document.getElementById('playerName').innerText = myPlayer.name;
+        document.getElementById('money').innerText = Math.floor(myPlayer.money);
+        document.getElementById('military').innerText = myPlayer.militaryStrength;
+        let income = 0;
+        for (let b of myPlayer.buildings) {
+            income += (BUILDINGS_DATA[b.type]?.incomePerSec || 0);
+        }
+        document.getElementById('income').innerText = income;
+        // кнопки построек
+        let panel = document.getElementById('buildingsPanel');
+        panel.innerHTML = '';
+        for (let [type, data] of Object.entries(BUILDINGS_DATA)) {
+            let btn = document.createElement('button');
+            btn.className = 'building-btn';
+            let cost = data.cost;
+            if (type === 'military_station') {
+                let count = myPlayer.buildings.filter(b => b.type === 'military_station').length;
+                cost = data.cost * Math.pow(2, count);
+            }
+            btn.innerText = `${data.name} (${cost}💰)`;
+            btn.onclick = (e) => { e.stopPropagation(); selectedBuildingType = type; addNotification(`Выбрано: ${data.name}. Тапните на свою землю`); };
+            panel.appendChild(btn);
+        }
+        // выпадающий список игроков для войн/союзов
+        let select = document.getElementById('targetPlayerSelect');
+        select.innerHTML = '';
+        players.forEach(p => {
+            if (p.id !== myPlayer.id) {
+                let opt = document.createElement('option');
+                opt.value = p.id;
+                opt.innerText = p.name;
+                select.appendChild(opt);
+            }
+        });
+    }
+
+    // Обработка клика по карте
+    async function handleCanvasTap(e) {
+        if (!myPlayer) return;
+        const rect = canvas.getBoundingClientRect();
+        const scaleX = canvas.width / rect.width;
+        const scaleY = canvas.height / rect.height;
+        let clientX, clientY;
+        if (e.touches) {
+            clientX = e.touches[0].clientX;
+            clientY = e.touches[0].clientY;
+        } else {
+            clientX = e.clientX;
+            clientY = e.clientY;
+        }
+        let canvasX = (clientX - rect.left) * scaleX;
+        let canvasY = (clientY - rect.top) * scaleY;
+        let gridX = Math.floor(canvasX / CELL_W);
+        let gridY = Math.floor(canvasY / CELL_H);
+        if (gridX<0 || gridX>=MAP_W || gridY<0 || gridY>=MAP_H) return;
+
+        // Если выбрано строительство
+        if (selectedBuildingType) {
+            // Проверка принадлежности клетки
+            let isMine = myPlayer.cells.some(cell => cell.x===gridX && cell.y===gridY);
+            if (!isMine) { addNotification("Это не ваша земля!"); selectedBuildingType=null; return; }
+            let data = BUILDINGS_DATA[selectedBuildingType];
+            let cost = data.cost;
+            if (selectedBuildingType === 'military_station') {
+                let count = myPlayer.buildings.filter(b => b.type === 'military_station').length;
+                cost = data.cost * Math.pow(2, count);
+            }
+            if (selectedBuildingType === 'mine' && myPlayer.buildings.filter(b=>b.type==='mine').length >= 10) {
+                addNotification("Максимум 10 шахт"); selectedBuildingType=null; return;
+            }
+            if (myPlayer.money < cost) { addNotification("Не хватает денег"); selectedBuildingType=null; return; }
+            // Отправить запрос на постройку через Firebase
+            const buildingRef = db.ref('buildings').push();
+            await buildingRef.set({
+                id: buildingRef.key,
+                x: gridX, y: gridY,
+                type: selectedBuildingType,
+                ownerId: myPlayer.id,
+                createdAt: Date.now(),
+                lifetime: data.lifetimeSec ? Date.now() + data.lifetimeSec*1000 : null
+            });
+            // Списать деньги (будет применено при обработке на сервере, но для оптимизации сделаем локально)
+            myPlayer.money -= cost;
+            await db.ref('players/'+myPlayer.id+'/money').set(myPlayer.money);
+            selectedBuildingType = null;
+            addNotification(`Построено ${data.name}`);
+            return;
+        }
+
+        // Иначе --- атака? (если на здании противника)
+        let targetBuilding = buildings.find(b => b.x===gridX && b.y===gridY && b.ownerId !== myPlayer.id);
+        if (targetBuilding) {
+            let targetPlayer = players.find(p => p.id === targetBuilding.ownerId);
+            if (myPlayer.allies.includes(targetPlayer.id)) { addNotification("Нельзя атаковать союзника!"); return; }
+            let myPower = myPlayer.militaryStrength;
+            let enemyPower = targetPlayer.militaryStrength;
+            if (myPower > enemyPower) {
+                // захват здания
+                await db.ref('buildings/'+targetBuilding.id+'/ownerId').set(myPlayer.id);
+                addNotification(`Вы захватили ${targetBuilding.type} у ${targetPlayer.name}`);
+                // обновить силу
+                let myStrength = myPlayer.militaryStrength;
+                let enemyStrength = targetPlayer.militaryStrength;
+                if (targetBuilding.type === 'military_station') {
+                    await db.ref('players/'+myPlayer.id+'/militaryStrength').set(myStrength+1);
+                    await db.ref('players/'+targetPlayer.id+'/militaryStrength').set(enemyStrength-1);
+                }
+            } else {
+                addNotification(`Не удалось захватить, ваша сила ${myPower} < ${enemyPower}`);
+            }
+            return;
+        }
+    }
+
+    // Слушатели Firebase
+    function attachFirebaseListeners() {
+        db.ref('world').on('value', snap => { if(snap.val()) world = snap.val(); render(); });
+        db.ref('players').on('value', snap => {
+            if(snap.val()) {
+                players = Object.values(snap.val()).map(p => ({ ...p, cells: p.cells || [] }));
+                myPlayer = players.find(p => p.id === currentPlayerId);
+                if(myPlayer) updateUI();
+                render();
+            }
+        });
+        db.ref('buildings').on('value', snap => {
+            if(snap.val()) buildings = Object.values(snap.val());
+            render();
+            // Обновить списки зданий для игроков (для доходов)
+            players.forEach(p => p.buildings = buildings.filter(b => b.ownerId === p.id));
+            if(myPlayer) updateUI();
+        });
+    }
+
+    // Экономика на сервере (запускается только один раз, но для простоты будем локально обновлять доход раз в секунду)
+    function startEconomyLoop() {
+        setInterval(async () => {
+            if(!myPlayer) return;
+            let income = 0;
+            for(let b of myPlayer.buildings) {
+                let data = BUILDINGS_DATA[b.type];
+                if(data && data.incomePerSec) income += data.incomePerSec;
+            }
+            if(income>0) {
+                myPlayer.money += income;
+                await db.ref('players/'+myPlayer.id+'/money').set(myPlayer.money);
+                updateUI();
+            }
+            // Удаление временных зданий
+            let now = Date.now();
+            for(let b of buildings) {
+                if(b.lifetime && b.lifetime < now) {
+                    await db.ref('buildings/'+b.id).remove();
+                }
+            }
+        }, 1000);
+    }
+
+    // Восстание (каждые 5 минут)
+    function startRebellionLoop() {
+        setInterval(async () => {
+            let weakPlayers = players.filter(p => p.militaryStrength < 10 && p.id !== myPlayer?.id);
+            if(weakPlayers.length && players.length < 6) {
+                let rebel = weakPlayers[Math.floor(Math.random()*weakPlayers.length)];
+                let newId = Date.now() + '' + Math.random();
+                let newName = `Восстание ${Math.floor(Math.random()*100)}`;
+                let flag = `hsl(${Math.random()*360},70%,60%)`;
+                let rebelCells = rebel.cells;
+                let taken = rebelCells.slice(0, Math.floor(rebelCells.length/3));
+                let newPlayer = { id: newId, name: newName, flagColor: flag, money: 30, militaryStrength: 0, cells: taken, buildings: [], allies: [], enemies: [rebel.id] };
+                rebel.enemies.push(newId);
+                for(let cell of taken) {
+                    let idx = rebel.cells.findIndex(c => c.x===cell.x && c.y===cell.y);
+                    if(idx!==-1) rebel.cells.splice(idx,1);
+                }
+                await db.ref('players/'+newId).set(newPlayer);
+                await db.ref('players/'+rebel.id+'/cells').set(rebel.cells);
+                await db.ref('players/'+rebel.id+'/enemies').set(rebel.enemies);
+                addNotification(`⚠️ Восстание! ${newName} отделился от ${rebel.name}`);
+            }
+        }, 300000);
+    }
+
+    // Регистрация/вход игрока
+    async function joinGame(playerName) {
+        let playerId = localStorage.getItem('playerId');
+        if(!playerId) {
+            playerId = Date.now()+''+Math.random();
+            localStorage.setItem('playerId', playerId);
+        }
+        currentPlayerId = playerId;
+        // Смотрим, есть ли уже игрок в Firebase
+        let snapshot = await db.ref('players/'+playerId).get();
+        if(!snapshot.exists()) {
+            // Первый игрок? инициализируем мир
+            let worldSnap = await db.ref('world').get();
+            if(!worldSnap.exists()) {
+                let initState = initGameState([{ id: playerId, name: playerName }]);
+                await db.ref('world').set(initState.world);
+                await db.ref('players/'+playerId).set(initState.players[0]);
+            } else {
+                // Добавляем нового игрока в существующую игру
+                let playersSnap = await db.ref('players').get();
+                let existingPlayers = playersSnap.val() ? Object.values(playersSnap.val()) : [];
+                let newId = playerId;
+                let newPlayer = { id: newId, name: playerName, money: 50, militaryStrength: 0, cells: [], buildings: [], allies: [], enemies: [], flagColor: `hsl(${Math.random()*360},70%,60%)` };
+                // Нужно выделить ему территорию: берем свободные клетки материка
+                let worldData = await db.ref('world').get();
+                let land = getLandCells(worldData.val());
+                let takenCells = [];
+                for(let p of existingPlayers) if(p.cells) takenCells.push(...p.cells);
+                let free = land.filter(cell => !takenCells.some(t => t.x===cell.x && t.y===cell.y));
+                if(free.length < 5) free = land.slice(0,5); // защита
+                newPlayer.cells = free.slice(0, Math.floor(free.length / (existingPlayers.length+1)) || 5);
+                await db.ref('players/'+newId).set(newPlayer);
+            }
+        } else {
+            // просто обновляем имя если изменили
+            await db.ref('players/'+playerId+'/name').set(playerName);
+        }
+        attachFirebaseListeners();
+        startEconomyLoop();
+        startRebellionLoop();
+        canvas.addEventListener('click', handleCanvasTap);
+        canvas.addEventListener('touchstart', (e) => { e.preventDefault(); handleCanvasTap(e); });
+    }
+
+    // Интерфейс входа
+    function showLogin() {
+        let name = prompt("Введите имя страны / игрока:", "Империя");
+        if(name) joinGame(name);
+        else showLogin();
+    }
+    showLogin();
+
+    // Кнопки союзов/войн
+    document.getElementById('warBtn').onclick = async () => {
+        let targetId = document.getElementById('targetPlayerSelect').value;
+        if(!targetId) return;
+        let me = myPlayer;
+        let target = players.find(p => p.id === targetId);
+        if(me.allies.includes(targetId)) { addNotification("Сначала разорвите союз!"); return; }
+        if(!me.enemies.includes(targetId)) {
+            me.enemies.push(targetId);
+            target.enemies.push(me.id);
+            await db.ref('players/'+me.id+'/enemies').set(me.enemies);
+            await db.ref('players/'+targetId+'/enemies').set(target.enemies);
+            addNotification(`⚔️ Война между ${me.name} и ${target.name}`);
+        }
+    };
+    document.getElementById('allyBtn').onclick = async () => {
+        let targetId = document.getElementById('targetPlayerSelect').value;
+        if(!targetId) return;
+        let me = myPlayer;
+        let target = players.find(p => p.id === targetId);
+        if(me.enemies.includes(targetId)) { addNotification("Сначала заключите мир (пока нельзя)"); return; }
+        if(!me.allies.includes(targetId)) {
+            me.allies.push(targetId);
+            target.allies.push(me.id);
+            await db.ref('players/'+me.id+'/allies').set(me.allies);
+            await db.ref('players/'+targetId+'/allies').set(target.allies);
+            addNotification(`🤝 Союз между ${me.name} и ${target.name}`);
+        }
+    };
+    document.getElementById('breakAllyBtn').onclick = async () => {
+        let targetId = document.getElementById('targetPlayerSelect').value;
+        if(!targetId) return;
+        let me = myPlayer;
+        if(me.allies.includes(targetId)) {
+            me.allies = me.allies.filter(id => id !== targetId);
+            let target = players.find(p => p.id === targetId);
+            if(target) target.allies = target.allies.filter(id => id !== me.id);
+            await db.ref('players/'+me.id+'/allies').set(me.allies);
+            await db.ref('players/'+targetId+'/allies').set(target.allies);
+            addNotification(`💔 Союз разорван`);
+        }
+    };
+
+    // Находитель открывает острова (будет вызываться на сервере раз в 10 сек, но сделаем локально у каждого)
+    setInterval(() => {
+        if(!myPlayer) return;
+        let finders = myPlayer.buildings.filter(b => b.type === 'finder');
+        if(finders.length && world) {
+            // Для каждого находителя с шансом 10% открыть ближайший скрытый остров
+            for(let f of finders) {
+                if(Math.random()<0.1) {
+                    for(let rad=1; rad<15; rad++) {
+                        for(let dx=-rad; dx<=rad; dx++) {
+                            for(let dy=-rad; dy<=rad; dy++) {
+                                let nx = f.x+dx, ny = f.y+dy;
+                                if(nx>=0 && nx<MAP_W && ny>=0 && ny<MAP_H && world[nx][ny] === 2) {
+                                    world[nx][ny] = 3;
+                                    db.ref('world/'+nx+'/'+ny).set(3);
+                                    // Нефть?
+                                    if(Math.random()<0.2) {
+                                        myPlayer.money *= 2;
+                                        db.ref('players/'+myPlayer.id+'/money').set(myPlayer.money);
+                                        addNotification("🛢️ Нефть! Ваши деньги удвоены!");
+                                    }
+                                    addNotification(`🔭 ${myPlayer.name} открыл новый остров!`);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }, 5000);
+</script>
+</body>
+</html>
